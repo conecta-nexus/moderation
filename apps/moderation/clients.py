@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any
 from uuid import UUID
 
@@ -35,6 +36,38 @@ def _build_headers(auth_header: str | None) -> dict[str, str]:
     return headers
 
 
+def _request_with_cold_start_retry(
+    method: str,
+    url: str,
+    *,
+    json: dict[str, Any],
+    headers: dict[str, str],
+    timeout: float,
+    service_label: str,
+    max_retries: int = 2,
+) -> httpx.Response:
+    """Execute downstream moderation request retrying transient Cloud Run cold-start errors."""
+    for attempt in range(max_retries + 1):
+        try:
+            with httpx.Client(timeout=timeout) as client:
+                response = client.request(method, url, json=json, headers=headers)
+        except httpx.RequestError as exc:
+            if attempt < max_retries:
+                time.sleep(0.25 * (2**attempt))
+                continue
+            logger.error("%s service request failed during moderation: %s", service_label, exc)
+            raise ModerationUpstreamUnavailableError(
+                f"{service_label} service is unavailable."
+            ) from exc
+
+        if response.status_code >= 500 and attempt < max_retries:
+            time.sleep(0.25 * (2**attempt))
+            continue
+        return response
+
+    raise ModerationUpstreamUnavailableError(f"{service_label} service is unavailable.")
+
+
 class ChallengeModerationClient:
     """Client to suspend challenges via the Challenge microservice."""
 
@@ -52,7 +85,7 @@ class ChallengeModerationClient:
         self.timeout = (
             timeout_seconds
             if timeout_seconds is not None
-            else getattr(settings, "SERVICE_TIMEOUT_SECONDS", 5.0)
+            else getattr(settings, "SERVICE_TIMEOUT_SECONDS", 10.0)
         )
 
     def suspend_challenge(
@@ -63,18 +96,14 @@ class ChallengeModerationClient:
     ) -> dict[str, Any]:
         """Suspend a challenge upstream by transitioning it to CANCELLED."""
         url = f"{self.base_url}/api/v1/challenges/{challenge_id}/suspend"
-        try:
-            with httpx.Client(timeout=self.timeout) as client:
-                response = client.post(
-                    url,
-                    json={"justification": justification},
-                    headers=_build_headers(auth_header),
-                )
-        except httpx.RequestError as exc:
-            logger.error("Challenge service request failed during suspension: %s", exc)
-            raise ModerationUpstreamUnavailableError(
-                "Challenge service is unavailable."
-            ) from exc
+        response = _request_with_cold_start_retry(
+            "POST",
+            url,
+            json={"justification": justification},
+            headers=_build_headers(auth_header),
+            timeout=self.timeout,
+            service_label="Challenge",
+        )
 
         if response.status_code == 404:
             raise ModerationTargetNotFoundError("Challenge not found.")
@@ -110,7 +139,7 @@ class AuthModerationClient:
         self.timeout = (
             timeout_seconds
             if timeout_seconds is not None
-            else getattr(settings, "SERVICE_TIMEOUT_SECONDS", 5.0)
+            else getattr(settings, "SERVICE_TIMEOUT_SECONDS", 10.0)
         )
 
     def suspend_user(
@@ -120,18 +149,14 @@ class AuthModerationClient:
     ) -> dict[str, Any]:
         """Deactivate a user account upstream via PATCH /api/v1/auth/users/{id}/status."""
         url = f"{self.base_url}/api/v1/auth/users/{user_id}/status"
-        try:
-            with httpx.Client(timeout=self.timeout) as client:
-                response = client.patch(
-                    url,
-                    json={"is_active": False},
-                    headers=_build_headers(auth_header),
-                )
-        except httpx.RequestError as exc:
-            logger.error("Auth service request failed during user suspension: %s", exc)
-            raise ModerationUpstreamUnavailableError(
-                "Auth service is unavailable."
-            ) from exc
+        response = _request_with_cold_start_retry(
+            "PATCH",
+            url,
+            json={"is_active": False},
+            headers=_build_headers(auth_header),
+            timeout=self.timeout,
+            service_label="Auth",
+        )
 
         if response.status_code == 404:
             raise ModerationTargetNotFoundError("User not found.")
